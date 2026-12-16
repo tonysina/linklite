@@ -292,6 +292,21 @@ final class G5Tests: XCTestCase {
         XCTAssertFalse(session.needsClose)
     }
 
+    func testAFailedCloseDoesNotHideTheActionsFailure() {
+        var session = ViewXpandDock.ControlSession()
+        XCTAssertThrowsError(try session.run(open: { $0() }, close: { throw G5Error("The dock controller timed out.") }) {
+            throw G5Error("The dock didn't confirm its new display setting.")
+        }) { error in
+            XCTAssertEqual(error.localizedDescription, "The dock didn't confirm its new display setting.")
+        }
+        XCTAssertTrue(session.needsClose)
+        // With nothing else failing, the close failure itself is reported.
+        var retry = ViewXpandDock.ControlSession()
+        XCTAssertThrowsError(try retry.run(open: { $0() }, close: { throw G5Error("The dock controller timed out.") }) {}) { error in
+            XCTAssertEqual(error.localizedDescription, "The dock controller timed out.")
+        }
+    }
+
     func testSpanPollKeepsConsentAcrossTwoOneTwoSinks() {
         let activity = G5Activity()
         let link = SplitLink.span(display: 3, uuid: "approved", branch: 12)

@@ -334,7 +334,13 @@ final class ViewXpandDock: @unchecked Sendable {
                 try open { needsClose = true }
                 try action()
             }
-            try finish(close)
+            do {
+                try finish(close)
+            } catch {
+                // The action's failure is the cause to report; needsClose keeps the close for a retry.
+                try result.get()
+                throw error
+            }
             try result.get()
         }
 
