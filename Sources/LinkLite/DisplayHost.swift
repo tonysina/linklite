@@ -70,6 +70,9 @@ final class DisplayHost {
     /// The capture attempt the gamma table was last sent for, per head. A new stream may follow a new engine mailbox,
     /// so the table is sent again when the attempt changes.
     private var gammaAttempts: [UInt8: CaptureAttempt] = [:]
+    /// The displays are asleep. The engine's power request is one-shot per head, so a head that attaches meanwhile
+    /// (a reconnect, a session retry) would otherwise light up and stay on for the rest of the sleep.
+    private var displaysAsleep = false
 
     init() {
         identities = DisplayIdentityAllocator(
@@ -242,6 +245,7 @@ final class DisplayHost {
     }
 
     func setDisplayPower(on: Bool) {
+        displaysAsleep = !on
         for head in heads.keys.sorted() {
             engine.setDisplayPower(head: head, on: on)
         }
@@ -283,6 +287,7 @@ final class DisplayHost {
         case .attached(let info):
             log.info("Head \(info.head) attached: \(info.name, privacy: .public) \(info.width)x\(info.height)@\(info.refreshHz)")
             runtime.send(.monitorAttached(HeadMonitor(info)))
+            if displaysAsleep { engine.setDisplayPower(head: info.head, on: false) }
         case .detached(let head):
             log.info("Head \(head) detached")
             runtime.send(.monitorDetached(head: head))
