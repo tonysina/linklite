@@ -589,7 +589,7 @@ public struct HeadController: Sendable {
             detachHead(head, keepDisplay: false)
             if state.rebuiltAfterTermination {
                 // A second loss: report it and wait for a new orientation choice or a reconnect.
-                heads[head] = Head(monitor: state.monitor, orientation: .standard, display: nil, creating: nil,
+                heads[head] = Head(monitor: state.monitor, orientation: state.orientation, display: nil, creating: nil,
                                    problem: "macOS removed the virtual display", rebuiltAfterTermination: true)
             } else {
                 replacements[head] = Replacement(monitor: state.monitor, rebuiltAfterTermination: true,
@@ -772,7 +772,11 @@ public struct HeadController: Sendable {
         state.usableBeforeStart = nil
         state.capture = .running(attempt, usable: usableEarly, grant: grant)
         state.problem = nil
-        if usableEarly { state.retryFailures = 0 }
+        if usableEarly {
+            state.retryFailures = 0
+            // The rebuilt display works, so a later removal is a new first loss, not a second one.
+            state.rebuiltAfterTermination = false
+        }
         heads[attempt.head] = state
         if !usableEarly { schedule(.firstFrame(attempt), HeadTiming.firstUsableFrameDeadline) }
     }
@@ -789,6 +793,7 @@ public struct HeadController: Sendable {
         guard case .running(attempt, usable: false, let grant) = state.capture else { return }
         state.capture = .running(attempt, usable: true, grant: grant)
         state.retryFailures = 0
+        state.rebuiltAfterTermination = false
         heads[attempt.head] = state
         cancel(.firstFrame(attempt))
     }

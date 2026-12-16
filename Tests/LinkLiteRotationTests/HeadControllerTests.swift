@@ -603,15 +603,31 @@ func aLegacyIdentityRecordReachesEachTwinWhicheverHeadComesUpFirst(bFirst: Bool)
     #expect(rig.effects.pendingStarts.count == 1)
 }
 
+/// Answers releases, mode setups and capture starts, but never reports a usable frame.
 @MainActor
-@Test func aSecondRemovalOfTheVirtualDisplayReportsTheHeadLost() throws {
+private func settleWithoutFrames(_ rig: Rig) {
+    while true {
+        if !rig.effects.pendingReleases.isEmpty {
+            rig.send(.displayReleased(display: rig.effects.pendingReleases.removeFirst()))
+        } else if !rig.effects.pendingModes.isEmpty {
+            rig.answerMode(.applied)
+        } else if !rig.effects.pendingStarts.isEmpty {
+            rig.send(.captureStarted(rig.effects.pendingStarts.removeFirst()))
+        } else {
+            return
+        }
+    }
+}
+
+@MainActor
+@Test func aSecondRemovalBeforeTheRebuiltDisplayWorksReportsTheHeadLost() throws {
     let rig = Rig()
     rig.send(.monitorAttached(monitor(0)))
     rig.settle()
     let first = try #require(rig.status(0)?.display)
 
     rig.send(.displayTerminated(display: first))
-    rig.settle()
+    settleWithoutFrames(rig)
     let second = try #require(rig.status(0)?.display)
     #expect(second != first, "the first removal is rebuilt")
 
@@ -619,6 +635,43 @@ func aLegacyIdentityRecordReachesEachTwinWhicheverHeadComesUpFirst(bFirst: Bool)
     rig.settle()
     #expect(rig.status(0)?.display == nil)
     #expect(rig.status(0)?.problem == "macOS removed the virtual display")
+}
+
+@MainActor
+@Test func aRemovalAfterTheRebuiltDisplayWorkedIsRebuiltAgain() throws {
+    let rig = Rig()
+    rig.send(.monitorAttached(monitor(0)))
+    rig.settle()
+    let first = try #require(rig.status(0)?.display)
+
+    rig.send(.displayTerminated(display: first))
+    rig.settle()                                        // the rebuilt display delivers a usable frame
+    let second = try #require(rig.status(0)?.display)
+
+    rig.send(.displayTerminated(display: second))
+    rig.settle()
+    let third = try #require(rig.status(0)?.display, "a later, unrelated removal is a new first loss")
+    #expect(third != second)
+    #expect(rig.status(0)?.problem == nil)
+}
+
+@MainActor
+@Test func aHeadLostToASecondRemovalKeepsItsRotation() throws {
+    let rig = Rig()
+    rig.send(.monitorAttached(monitor(0)))
+    rig.settle()
+    rig.send(.setOrientation(head: 0, orientation: .upsideDown))
+    rig.settle()
+    let stored = rig.controller.preferences.propertyList
+    let first = try #require(rig.status(0)?.display)
+
+    rig.send(.displayTerminated(display: first))
+    settleWithoutFrames(rig)
+    rig.send(.displayTerminated(display: try #require(rig.status(0)?.display)))
+    rig.settle()
+    #expect(rig.status(0)?.display == nil)
+    #expect(rig.status(0)?.orientation == .upsideDown, "the menu must not show 0° for a monitor saved at 180°")
+    #expect(rig.controller.preferences.propertyList == stored)
 }
 
 @MainActor
