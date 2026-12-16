@@ -915,10 +915,13 @@ fn run_session(
             .find(|&head| outputs[head].as_ref().is_some_and(|output| output.lit))
             .unwrap_or(0);
         for head in (0..MAX_CONNECTORS).map(|i| (first_head + i) % MAX_CONNECTORS) {
-            let Some(output) = outputs[head].as_mut() else { continue };
-            if let Some(on) = shared.take_power(head) {
-                set_power(&mut session, output, head as u8, on)?;
+            if outputs[head].is_none() {
+                continue;
             }
+            if let Some(on) = shared.take_power(head) {
+                set_power(&mut session, outputs, head, on)?;
+            }
+            let Some(output) = outputs[head].as_mut() else { continue };
             if !output.lit {
                 continue;
             }
@@ -1088,15 +1091,7 @@ fn attach(
         refresh_hz: monitor.preferred.refresh_hz,
     };
     if !session.activate_mode(head, mode.width, mode.height, mode.refresh_hz)? {
-        // Only a dock that reconfigures whole declines a single connector; program them together.
-        let mut requests: Vec<(u8, usize, usize, u32)> = (0u8..)
-            .zip(outputs.iter())
-            .filter_map(|(other, output)| {
-                output.as_ref().map(|o| (other, o.mode.width, o.mode.height, o.mode.refresh_hz))
-            })
-            .collect();
-        requests.push((head, mode.width, mode.height, mode.refresh_hz));
-        session.activate_modes(&requests)?;
+        session.activate_modes(&modeset_with_lit(outputs, head, mode))?;
     }
     let (padded_width, padded_height) = padded(session.profile(), mode.width, mode.height);
     let (strip_w, strip_h) = session.profile().strip_dims();
@@ -1123,6 +1118,23 @@ fn attach(
         next_repaint: Instant::now(),
     });
     Ok(true)
+}
+
+/// Every lit head's mode plus `head` at `mode`, for a dock that reconfigures whole: it declines a
+/// single connector while another is lit, so they are programmed together. Heads powered down
+/// stay down.
+fn modeset_with_lit(outputs: &[Option<Output>; MAX_CONNECTORS], head: u8, mode: Mode) -> Vec<(u8, usize, usize, u32)> {
+    let mut requests: Vec<(u8, usize, usize, u32)> = (0u8..)
+        .zip(outputs.iter())
+        .filter_map(|(other, output)| {
+            output
+                .as_ref()
+                .filter(|o| o.lit && other != head)
+                .map(|o| (other, o.mode.width, o.mode.height, o.mode.refresh_hz))
+        })
+        .collect();
+    requests.push((head, mode.width, mode.height, mode.refresh_hz));
+    requests
 }
 
 /// One refresh period of `mode`.
@@ -1182,17 +1194,29 @@ fn sync_cursor(
     Ok(())
 }
 
-fn set_power(session: &mut ControlSession, output: &mut Output, head: u8, on: bool) -> Result<(), String> {
+fn set_power(
+    session: &mut ControlSession,
+    outputs: &mut [Option<Output>; MAX_CONNECTORS],
+    head: usize,
+    on: bool,
+) -> Result<(), String> {
+    let Some(output) = outputs[head].as_mut() else { return Ok(()) };
     match (on, output.lit) {
         (false, true) => {
-            session.deactivate_mode(head, output.mode.width, output.mode.height)?;
+            session.deactivate_mode(head as u8, output.mode.width, output.mode.height)?;
             output.lit = false;
             // Presence can read negative while a sink is powered down; give it time on wake.
             output.presence_grace_until = Instant::now() + PRESENCE_GRACE;
         }
         (true, false) => {
             let mode = output.mode;
-            output.lit = session.activate_mode(head, mode.width, mode.height, mode.refresh_hz)?;
+            // On wake, the second head of a dock that reconfigures whole is declined while the
+            // first is lit again; program them together, as attach does, or it stays dark.
+            if !session.activate_mode(head as u8, mode.width, mode.height, mode.refresh_hz)? {
+                session.activate_modes(&modeset_with_lit(outputs, head as u8, mode))?;
+            }
+            let output = outputs[head].as_mut().expect("checked above");
+            output.lit = true;
             output.presence_grace_until = Instant::now() + PRESENCE_GRACE;
         }
         _ => {}
@@ -1257,6 +1281,46 @@ mod tests {
     /// A surface whose codec strips are `strip_w` x `strip_h` (1x1 makes every pixel a strip).
     fn accepting(width: usize, height: usize, padded_width: usize, padded_height: usize) -> Accepting {
         Accepting { width, height, padded_width, padded_height, strip_w: 1, strip_h: 1 }
+    }
+
+    fn output(width: usize, height: usize, lit: bool) -> Output {
+        Output {
+            mode: Mode { width, height, refresh_hz: 60 },
+            lit,
+            padded_width: width,
+            padded_height: height,
+            shadow: Vec::new(),
+            edid: Vec::new(),
+            presence_debounce: 0,
+            silent_probes: 0,
+            presence_grace_until: Instant::now(),
+            cursor_shape_gen: 0,
+            cursor_visible: false,
+            cursor_gamma_gen: 0,
+            last_change: Instant::now(),
+            settled: true,
+            next_repaint: Instant::now(),
+        }
+    }
+
+    /// Waking the second head of a dock that reconfigures whole reprograms the lit heads with it,
+    /// once each, and leaves heads that are still powered down alone.
+    #[test]
+    fn a_dock_wide_modeset_carries_the_lit_heads_and_the_woken_one() {
+        let mut outputs: [Option<Output>; MAX_CONNECTORS] = core::array::from_fn(|_| None);
+        outputs[0] = Some(output(2560, 1440, true));
+        outputs[1] = Some(output(1920, 1080, false)); // the head being woken
+        outputs[2] = Some(output(3840, 2160, false)); // still powered down
+        let woken = Mode { width: 1920, height: 1080, refresh_hz: 60 };
+        assert_eq!(
+            modeset_with_lit(&outputs, 1, woken),
+            vec![(0, 2560, 1440, 60), (1, 1920, 1080, 60)]
+        );
+        // A new monitor on an empty socket joins the lit ones the same way.
+        assert_eq!(
+            modeset_with_lit(&outputs, 3, woken),
+            vec![(0, 2560, 1440, 60), (3, 1920, 1080, 60)]
+        );
     }
 
     #[test]
